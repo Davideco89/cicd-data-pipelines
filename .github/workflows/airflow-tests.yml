@@ -1,0 +1,26 @@
+name: Airflow tests
+
+"on":
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  airflow:
+    name: DAG validation and unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run unittest in Airflow
+        run: |
+          docker run --rm --entrypoint python \
+            -v "${PWD}/dags:/workspace/dags:ro" \
+            -v "${PWD}/tests:/workspace/tests:ro" \
+            -v "${PWD}/dbt_project/seeds:/workspace/dbt_project/seeds:ro" \
+            -w /workspace apache/airflow:slim-3.4.1 \
+            -B -m unittest discover -s tests -v
