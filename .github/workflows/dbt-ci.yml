@@ -1,0 +1,105 @@
+name: dbt CI
+
+"on":
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: SQLFluff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - run: sqlfluff lint dbt_project/models dbt_project/tests
+      - name: Require a same-repository PR for the authenticated build
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::BigQuery CI requires a branch in this repository."
+          exit 1
+
+  build:
+    name: dbt build
+    needs: lint
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      DBT_GCP_PROJECT: arctic-keyword-507413-c8
+      DBT_CI_DATASET: ci_pr_${{ github.event.number }}_${{ github.run_id }}_${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13.14"
+          cache: pip
+          cache-dependency-path: requirements-dbt.txt
+      - run: |
+          python -m pip install -r requirements-dbt.txt
+          python -m pip check
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ env.DBT_GCP_PROJECT }}
+          workload_identity_provider: >-
+            projects/477654861785/locations/global/workloadIdentityPools/github-cicd/providers/github
+          service_account: cicd-dbt-ci@arctic-keyword-507413-c8.iam.gserviceaccount.com
+
+      - name: Create a new EU dataset
+        id: dataset
+        shell: python
+        run: |
+          import os
+          from google.cloud import bigquery
+
+          client = bigquery.Client(project=os.environ["DBT_GCP_PROJECT"])
+          ref = bigquery.DatasetReference(client.project, os.environ["DBT_CI_DATASET"])
+          dataset = bigquery.Dataset(ref)
+          dataset.location = "EU"
+          client.create_dataset(dataset, exists_ok=False)
+
+      - name: Build and test seeds and models
+        id: dbt
+        working-directory: dbt_project
+        run: dbt build --profiles-dir . --target ci
+
+      - name: Delete only the dataset created by this attempt
+        if: always() && steps.dataset.outcome == 'success'
+        shell: python
+        run: |
+          import os
+          import re
+          from google.cloud import bigquery
+
+          name = os.environ["DBT_CI_DATASET"]
+          expected = "ci_pr_${{ github.event.number }}_${{ github.run_id }}_${{ github.run_attempt }}"
+          if name != expected or not re.fullmatch(r"ci_pr_[0-9]+_[0-9]+_[0-9]+", name):
+              raise ValueError("Refusing to delete an unexpected dataset")
+          client = bigquery.Client(project=os.environ["DBT_GCP_PROJECT"])
+          client.delete_dataset(bigquery.DatasetReference(client.project, name), delete_contents=True)
+          print(f"Deleted {client.project}.{name}")
+
+      - name: Preserve dbt results even on test failure
+        if: always() && (steps.dbt.outcome == 'success' || steps.dbt.outcome == 'failure')
+        uses: actions/upload-artifact@v6
+        with:
+          name: dbt-${{ env.DBT_CI_DATASET }}
+          path: |
+            dbt_project/target/manifest.json
+            dbt_project/target/run_results.json
+          if-no-files-found: error
