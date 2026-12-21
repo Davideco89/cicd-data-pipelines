@@ -1,0 +1,156 @@
+name: Terraform
+
+"on":
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  trust:
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Require the repository owner and a trusted source branch
+        if: >-
+          github.repository_id != '1426770713' ||
+          github.repository_owner_id != '188321134' ||
+          github.actor_id != '188321134' ||
+          github.triggering_actor != 'Davideco89' ||
+          (github.event_name == 'pull_request' &&
+          (github.event.pull_request.head.repo.full_name != github.repository ||
+          github.event.pull_request.user.id != 188321134))
+        run: |
+          echo "::error::Untrusted source for Terraform deployment."
+          exit 1
+      - name: Require a merged pull request for this main commit
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+            jq -e --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+              any(.[]; .merged_at != null and .base.ref == "main" and
+                .base.repo.full_name == $repo and .merge_commit_sha == $sha)'
+      - run: echo "Trusted source for Terraform."
+
+  terraform:
+    needs: trust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: ${{ fromJSON(github.event_name == 'push' && '["dev"]' || '["dev","staging","prod"]') }}
+    concurrency:
+      group: terraform-${{ github.event_name }}-${{ matrix.environment }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+        working-directory: terraform
+    env:
+      TF_WORKSPACE: ${{ matrix.environment }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      GCP_PROJECT: arctic-keyword-507413-c8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.13.5
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive
+
+      - name: Verify the existing HCP Terraform workspace before initialization
+        env:
+          TF_TOKEN_app_terraform_io: ${{ secrets.TF_API_TOKEN }}
+        run: |
+          set -u
+          org=davideco89-data-engineering
+          workspace="cicd-data-pipelines-$TF_WORKSPACE"
+          hcp_get() {
+            curl -fsS -H "Authorization: Bearer ${TF_TOKEN_app_terraform_io:?}" \
+              "https://app.terraform.io/api/v2/$1"
+          }
+          project=$(hcp_get "organizations/$org/workspaces/$workspace" |
+            jq -er --arg org "$org" --arg ws "$workspace" '
+              .data | select(.relationships.organization.data.id == $org and
+                .attributes.name == $ws and .attributes."execution-mode" == "local")
+              | .relationships.project.data.id | select(test("^prj-[a-zA-Z0-9]+$"))')
+          hcp_get "projects/$project" | jq -e --arg id "$project" '
+            .data.id == $id and .data.attributes.name == "cicd-data-pipelines"'
+
+      - name: Initialize remote state
+        env:
+          TF_TOKEN_app_terraform_io: ${{ secrets.TF_API_TOKEN }}
+        run: |
+          terraform init -lockfile=readonly
+          test "$(terraform workspace show)" = "$TF_WORKSPACE"
+      - run: terraform validate
+
+      - uses: google-github-actions/auth@v3
+        id: auth
+        with:
+          project_id: ${{ env.GCP_PROJECT }}
+          workload_identity_provider: >-
+            projects/477654861785/locations/global/workloadIdentityPools/github-cicd/providers/github
+          service_account: cicd-dbt-ci@arctic-keyword-507413-c8.iam.gserviceaccount.com
+          token_format: ${{ matrix.environment == 'dev' && 'access_token' || '' }}
+
+      - name: Plan the checked-out revision
+        env:
+          TF_TOKEN_app_terraform_io: ${{ secrets.TF_API_TOKEN }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          terraform plan -lock-timeout=2m -var-file="environments/$TF_WORKSPACE.tfvars" -out=deployment.tfplan
+
+      - name: Allow only creation or no change for the EU dev dataset
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.environment == 'dev'
+        run: |
+          terraform show -json deployment.tfplan | jq -e --arg project "$GCP_PROJECT" '
+            .variables.environment.value == "dev" and
+            (.resource_changes | length == 1) and
+            (.resource_changes[0] |
+              .address == "google_bigquery_dataset.pipeline" and
+              .previous_address == null and .change.importing == null and
+              (.change.actions == ["create"] or .change.actions == ["no-op"]) and
+              .change.after.project == $project and .change.after.location == "EU" and
+              .change.after.dataset_id == "cicd_pipeline_dev")'
+
+      - name: Require disabled billing and no linked billing account
+        if: matrix.environment == 'dev'
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          curl -fsS -H "Authorization: Bearer ${ACCESS_TOKEN:?}" \
+            "https://cloudbilling.googleapis.com/v1/projects/$GCP_PROJECT/billingInfo" |
+            jq -e --arg project "$GCP_PROJECT" '
+              .projectId == $project and .billingEnabled == false and
+              (.billingAccountName == null or .billingAccountName == "")'
+
+      - name: Reject stale deployments
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.environment == 'dev'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          test "$head_sha" = "$GITHUB_SHA"
+
+      - name: Apply the saved plan and require a clean follow-up plan
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.environment == 'dev'
+        env:
+          TF_TOKEN_app_terraform_io: ${{ secrets.TF_API_TOKEN }}
+        run: |
+          terraform apply -lock-timeout=2m deployment.tfplan
+          terraform plan -lock-timeout=2m -var-file=environments/dev.tfvars -detailed-exitcode
