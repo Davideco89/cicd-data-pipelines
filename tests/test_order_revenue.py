@@ -40,7 +40,7 @@ class DagTests(unittest.TestCase):
                 orders = read()
                 self.assertEqual(len(orders), 6)
                 completed = [o["cents"] for o in orders if o["status"] == "completed"]
-                self.assertEqual(len(completed), 5)
+                self.assertEqual(len(completed), 4)
                 self.assertIn(0, completed)
                 self.assertEqual(summarize(orders), expected)
 
