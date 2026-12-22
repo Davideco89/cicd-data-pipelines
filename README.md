@@ -4,7 +4,18 @@ This project uses synthetic customer and order data to test changes to a BigQuer
 revenue mart, an Airflow DAG and Terraform infrastructure. Five of six orders are
 completed, including one for zero euros. Together they contribute €250 in revenue.
 
-## What runs on a pull request to main
+## Scope and requirements
+
+The [DataSkew project brief](https://dataskew.io/projects/cicd-data-pipelines/)
+calls for local quality checks, pull request tests, Terraform deployments,
+protected branches and contributor documentation. This implementation focuses on
+those requirements. Optional notifications and data diff checks are out of scope.
+
+## Architecture and data flow
+
+Pull requests to `main` trigger four workflows. The dbt and Airflow checks
+independently read the same orders fixture. The Terraform dataset is separate
+from both the developer dataset and temporary CI datasets.
 
 | Workflow | Checks |
 | --- | --- |
@@ -16,6 +27,50 @@ completed, including one for zero euros. Together they contribute €250 in reve
 The [Airflow DAG](dags/order_revenue.py) reads orders only at task execution.
 It recomputes totals without external writes. Each task has a two-minute timeout
 and one retry after 30 seconds. CI tests the DAG without running a scheduler.
+
+## Repository structure
+
+```text
+.
+├── .github/workflows/          GitHub Actions definitions
+├── .pre-commit-config.yaml     Local and CI hooks
+├── .sqlfluff                  BigQuery SQL rules
+├── dags/order_revenue.py      Airflow tasks
+├── dbt_project/
+│   ├── seeds/                 Synthetic CSV inputs and tests
+│   ├── models/                Staging views, revenue mart and tests
+│   ├── tests/                 Amount and reconciliation checks
+│   └── profiles.yml           Development and CI targets
+├── terraform/
+│   ├── environments/          dev, staging and prod variable files
+│   ├── backend.tf             Remote workspace mapping
+│   └── main.tf                Dataset and safeguards
+├── tests/test_order_revenue.py
+├── requirements-dev.txt
+├── requirements-dbt.txt
+├── setup.ps1
+├── setup.bat
+└── setup.sh
+```
+
+Git ignores the local `.venv`, dbt's generated `target/` and `logs/` directories,
+Terraform working directories and saved plans.
+
+## Data contract
+
+Each build processes the full [CSV snapshot](dbt_project/seeds/) for January 1–3,
+2026. Dates are calendar dates without a time zone. All input fields are required.
+
+| Relation | Grain and key | Fields and rules |
+| --- | --- | --- |
+| `raw_customers` → `stg_customers` | One row per `customer_id` (STRING) | Four customers with a `customer_name` (STRING). Three have orders. |
+| `raw_orders` → `stg_orders` | One row per `order_id` (STRING) | `customer_id` (STRING) must exist in customers. `order_date` is a DATE, `status` (STRING) is `completed` or `cancelled`, and `amount_cents` is a nonnegative INT64 in EUR cents. |
+| `fct_daily_revenue` | One row per `order_date` with completed orders | `completed_order_count` counts all completed rows. `revenue_cents` sums their amounts. Both are INT64. |
+
+The staging views retain cancelled orders. The [mart](dbt_project/models/marts/fct_daily_revenue.sql)
+filters them out before aggregation. Each full build replaces the unpartitioned
+mart table. Data test failures fail the build. The [reconciliation test](dbt_project/tests/assert_daily_revenue_reconciles.sql)
+compares both metrics against raw orders and detects missing or extra dates.
 
 ## Local setup
 
@@ -109,6 +164,38 @@ Keep the [profile](dbt_project/profiles.yml) on `dev` locally. CI sets
 checks the exact name before cleanup. Inspect `manifest.json` and `run_results.json`
 in the run's `dbt-<dataset>` artifact, including after a failed test.
 
+## Validation and observed results
+
+| Check | Historical evidence | Observed result | Date / environment |
+| --- | --- | --- | --- |
+| Local dbt build | Recorded build results | Two seeds and three models built, 28 tests passed. | 2026-11-12, BigQuery EU |
+| Manual mart reconciliation | Daily counts and revenue compared with completed orders | Five completed orders, 25,000 cents across three dates. | 2026-11-12, BigQuery EU |
+| Airflow and branch protection | [PR #5](https://github.com/Davideco89/cicd-data-pipelines/pull/5) | An incorrect expected count blocked merging. Restoring five passed all eight checks. | 2026-12-21, GitHub Actions |
+| Terraform drift check | [Follow-up plan](https://github.com/Davideco89/cicd-data-pipelines/actions/runs/50876570569) | No changes after aligning expiration defaults. | 2026-12-21, GitHub Actions, dev |
+
+The project notes proposed a single-threaded build. The exact historical command
+was not confirmed. To reproduce that configuration from `dbt_project/`, run
+`dbt build --profiles-dir . --target dev --threads 1` with the development
+environment configured as above and its virtual environment active.
+
+The daily reconciliation produced the following results.
+
+| Order date | Completed orders | Revenue (EUR cents) |
+| --- | ---: | ---: |
+| 2026-01-01 | 2 | 15,000 |
+| 2026-01-02 | 1 | 7,500 |
+| 2026-01-03 | 2 | 2,500 |
+
+After a development build, use this separate query in the same project and EU
+location to check the overall totals. It does not verify the daily breakdown.
+
+```sql
+SELECT
+    SUM(completed_order_count) AS completed_orders,
+    SUM(revenue_cents) AS total_cents
+FROM `cicd_dev.fct_daily_revenue`
+```
+
 ## CI prerequisites and contribution workflow
 
 The following infrastructure is provisioned separately. A clone alone cannot
@@ -150,6 +237,21 @@ remote state, actual dataset and plan before retrying. A follow-up plan exits
 with 0 for no changes, 1 for an error and 2 for pending changes. Resolve drift
 through a reviewed PR. For a transient failure, rerun only the current merge after
 checking for active locks. Reverting code cannot restore deleted data or state.
+
+## Implementation decisions and deviations
+
+| Brief or reference | Choice | Reason | Verification |
+| --- | --- | --- | --- |
+| dbt PR build | Full build in an isolated dataset per attempt | The small fixture fits a full build without a production manifest. | Inspect the run artifact and cleanup log. |
+| Terraform environments | Plan all three, apply only dev | Limit writes in the shared Sandbox project. | Review the environment plans and dev follow-up plan. |
+| PR review | Require checks and resolved conversations with zero approvals | A sole maintainer cannot independently approve their own PR. | [Branch protection](#branch-protection) and PR #5. |
+
+## Known limitations
+
+The three-day fixture tests correctness at small scale. The DAG passes the full
+list of orders between tasks through XCom, so larger inputs would need a different
+handoff. Airflow tests do not exercise a live scheduler. Staging and production
+plans do not prove that deployments in those environments would succeed.
 
 ## Troubleshooting
 
@@ -256,3 +358,11 @@ An intentionally wrong completed-order count at `0af931b` caused
 and GitHub reported `BLOCKED`. Restoring the assertion at `84e0281` produced a
 [passing Airflow run](https://github.com/Davideco89/cicd-data-pipelines/actions/runs/50886071894),
 eight green checks and `CLEAN`. The test PR was closed without merging.
+
+## Credits and licence
+
+DataSkew supplied the project brief. The synthetic CSV fixtures were created for
+this repository. GitHub Actions, pre-commit, SQLFluff, dbt, Apache Airflow,
+Docker, Google Cloud and Terraform remain subject to their respective upstream
+licences or service terms. This repository's original code is released under
+the [MIT licence](LICENSE).
