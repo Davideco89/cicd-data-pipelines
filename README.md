@@ -196,6 +196,66 @@ SELECT
 FROM `cicd_dev.fct_daily_revenue`
 ```
 
+## Local Airflow scheduler acceptance
+
+The DAG has `schedule=None`. Manual triggers exercise the live scheduler without
+testing a recurring timetable. This local procedure is separate from the CI unit
+tests. Keep the timestamped report in the clone root as evidence. Git ignores
+`*.log` files.
+
+Run from the repository root with Docker in Linux container mode. The image must
+already be cached locally. Use a fresh log filename for each test.
+The three mounts are read-only. The container uses loopback only, publishes no
+ports and keeps its SQLite metadata, credentials and raw logs in temporary storage.
+
+### PowerShell
+
+```powershell
+$report = "airflow-$(Get-Date -Format yyyyMMdd-HHmmss).log"
+docker run --rm --pull never --network none --entrypoint bash `
+  -v "${PWD}/scripts:/checks:ro" `
+  -v "${PWD}/dags:/source/dags:ro" `
+  -v "${PWD}/dbt_project/seeds:/source/seeds:ro" `
+  apache/airflow:slim-3.4.1 /checks/airflow_acceptance.sh |
+  Tee-Object -FilePath $report
+if ($LASTEXITCODE -ne 0) { throw 'Airflow acceptance failed' }
+```
+
+### Bash
+
+```bash
+set -o pipefail
+docker run --rm --pull never --network none --entrypoint bash \
+  -v "${PWD}/scripts:/checks:ro" \
+  -v "${PWD}/dags:/source/dags:ro" \
+  -v "${PWD}/dbt_project/seeds:/source/seeds:ro" \
+  apache/airflow:slim-3.4.1 /checks/airflow_acceptance.sh |
+  tee "airflow-$(date +%Y%m%d-%H%M%S).log"
+```
+
+### Reading the evidence
+
+Require exit code zero and a final `PASS` record. The API server, DAG processor
+and scheduler run together with LocalExecutor. The script triggers three manual
+runs through the Airflow CLI and reads the resulting states and XComs from the
+local metadata database. It never calls the task functions directly.
+
+1. Baseline and restored runs must each return six orders, five completed including
+   one zero-value order, and daily totals of 15,000, 7,500 and 2,500 cents.
+2. Between those runs the private fixture changes O005 from zero to −1 cent.
+   Expect a retry, a failed validation task, an `upstream_failed` aggregation
+   and the same amount validation error in both `read_and_validate` attempt logs.
+
+The report includes run IDs, UTC observation times, task states, log references,
+the matched error and successful task payloads for this synthetic fixture.
+Raw log paths are internal to the disposable container. Only the captured
+report survives removal. A timeout or missing evidence fails the check.
+
+The [local run from 2026-12-24](docs/evidence/airflow-scheduler-2026-12-24.jsonl)
+records the successful baseline, the two failed validation attempts with the
+downstream task blocked, and the successful run after fixture restoration.
+The baseline and restored runs returned the same daily totals through XCom.
+
 ## CI prerequisites and contribution workflow
 
 The following infrastructure is provisioned separately. A clone alone cannot
@@ -250,7 +310,7 @@ checking for active locks. Reverting code cannot restore deleted data or state.
 
 The three-day fixture tests correctness at small scale. The DAG passes the full
 list of orders between tasks through XCom, so larger inputs would need a different
-handoff. Airflow tests do not exercise a live scheduler. Staging and production
+handoff. Airflow tests in CI do not exercise a live scheduler. Staging and production
 plans do not prove that deployments in those environments would succeed.
 
 ## Troubleshooting
